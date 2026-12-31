@@ -4,6 +4,8 @@ The Passport system is a separate, regional catalog of aircraft models, airports
 
 The catalog is built in batches and published as static files in S3. It supports county, state, and national (initially U.S.) scopes. It does not query or update the live Aircraft Data, Airport Data, Position Data, or User Data stores. The SkyScout app uses the user's own spotting logs to determine which catalog items are checked off; that personalization stays outside the regional catalog files.
 
+Source inventory, availability, licensing, and acquisition details are documented in [Passport ETL data sources](data-sources.md).
+
 ## Architecture
 
 ### 1. Big-picture processing timeline
@@ -36,7 +38,7 @@ These are static component architecture views, not request/response sequences. E
 
 #### 2.1 Airport reference build
 
-The Airport Processor builds a versioned airport reference dataset from FAA NASR, supplemented by OurAirports for IATA codes and aliases.
+The Airport Processor builds a versioned airport reference dataset from FAA NASR, supplemented by OurAirports for IATA codes and aliases. See [Airport Reference Database](airport-reference-database.md) for the planned construction and source-to-reference mapping.
 
 ```mermaid
 flowchart LR
@@ -61,7 +63,7 @@ flowchart LR
 
 #### 2.2 Airline lookup compilation
 
-The Airline Processor compiles a lookup of airline names and IATA/ICAO designators from Wikidata.
+The Airline Processor compiles a lookup of airline names and IATA/ICAO designators from Wikidata. See [Airline Reference Database](airline-reference-database.md) for the source-field mapping and matching rules.
 
 ```mermaid
 flowchart LR
@@ -154,14 +156,13 @@ flowchart LR
 
 #### 2.5 Flight record merge
 
-The Flight Record Merge Process reconciles BTS and ADS-B records against each other and the previous internal-record generation, then writes a new generation while retaining source evidence and leaving ambiguous matches separate.
+The Flight Record Merge Process reconciles BTS and ADS-B records against each other within the current one-year build, then writes a new internal flight-record dataset while retaining source evidence and leaving ambiguous matches separate.
 
 ```mermaid
 flowchart LR
     subgraph Inputs["Input data"]
         BTSRecords[("BTS transformed records")]
         ADSBRecords[("ADS-B transformed records")]
-        PreviousRecords[("Previous internal flight records")]
     end
     subgraph Business
         FlightRecordMerger["Flight Record Merge Process"]
@@ -172,12 +173,11 @@ flowchart LR
 
     BTSRecords -->|"source records"| FlightRecordMerger
     ADSBRecords -->|"source records"| FlightRecordMerger
-    PreviousRecords -->|"prior generation"| FlightRecordMerger
-    FlightRecordMerger -->|"writes next generation"| InternalRecords
+    FlightRecordMerger -->|"writes build dataset"| InternalRecords
 
     class BTSRecords btsData
     class ADSBRecords adsbData
-    class PreviousRecords,InternalRecords flightRecords
+    class InternalRecords flightRecords
     classDef btsData stroke:#be123c,stroke-width:3px
     classDef adsbData stroke:#dc2626,stroke-width:3px
     classDef flightRecords stroke:#2563eb,stroke-width:3px
@@ -277,7 +277,7 @@ flowchart LR
 2. Compile the airline lookup from Wikidata's IATA/ICAO designators. Build both reference databases before ingesting historical source records.
 3. Transform BTS records. Use the airport database to populate origin and destination details, the airline lookup to resolve the reporting carrier, and FAA aircraft reference data to resolve manufacturer/model from the tail number when available. Keep `tailNumber` on each source record, separate from the model-only `aircraft` object. Write the normalized records, source references, and field-level provenance to a BTS transformed-records dataset.
 4. Transform ADS-B.lol per-aircraft/day traces into individual flight legs. Use the airport database to infer origin and destination from leg endpoint coordinates, retaining that these airport assignments are inferred. Preserve each ADS-B source reference, raw `flight` value, geometry, `aircraftHex`, and available `tailNumber`; write the normalized records and field-level provenance to a separate ADS-B transformed-records dataset. The source transformers can run concurrently because they write separate datasets and do not reconcile against internal flight records.
-5. The Flight Record Merge Process reads both source datasets and the previous internal-record generation, then writes a new Internal flight records dataset. It matches records using the evidence below, preserves source references and provenance, and keeps ambiguous candidates unmerged. A `recordId` identifies a database record, not a flight or a cross-source match.
+5. The Flight Record Merge Process compares records from both source datasets within the one-year build and writes a new Internal flight records dataset from scratch. It matches records using the evidence below, preserves source references and provenance, and keeps ambiguous candidates unmerged. A `recordId` identifies a record in that build, not a flight or a cross-source match.
 6. For region assignment, the Route Processor reads Internal flight records and writes a separate Region-assigned flight records dataset. Use an observed ADS-B track when available. For a record without one, an FAA Preferred Route may provide temporary modeled geometry for analysis. Do not treat airport endpoints alone as an observed path.
 7. Intersect the selected geometry with county boundaries and attach every intersected `stateName`/`stateCode`/`countyName`/`countyGeoid` entry to the region-assigned record. Use the two-letter USPS state code and the Census five-digit county GEOID; retain the geometry source and county-boundary vintage as provenance. Do not persist FAA-derived route geometry just for this analysis. The Catalog Aggregator reads the Region-assigned flight records dataset and writes county, state, and U.S. summaries of aircraft models, airports, and airlines to a separate aggregated catalog database. Attribute airline counts only when airline identity is resolved.
 8. The Catalog Publisher reads the aggregated catalog database, creates versioned static files in S3, and updates the release manifest only after the files are complete. The client fetches the catalog file for the selected county, state, or U.S. scope and applies check-offs from the user's own logs. Refresh files when source data or the build process changes; Passport does not read user logs or the live system's databases.
@@ -311,7 +311,6 @@ The Route Processor writes region assignments to a separate dataset based on the
     "manufacturer": "aircraft-manufacturer",
     "model": "aircraft-model"
   },
-  "departureDate": "2026-06-15",
   "departureDateTimeUtc": "2026-06-15T22:40:00Z",
   "arrivalDateTimeUtc": "2026-06-16T01:15:00Z",
   "originAirport": {
@@ -345,20 +344,35 @@ The Route Processor writes region assignments to a separate dataset based on the
 }
 ```
 
-For each region entry, store `stateName`, the two-letter USPS `stateCode`, `countyName`, and `countyGeoid`. Census TIGER/Line supplies `COUNTYFP`, a three-digit county FIPS code within a state, and `GEOID`, the five-digit combination of `STATEFP` and `COUNTYFP`. Store `countyGeoid` as a string so leading zeros are preserved.
+The table below documents the example record's field lineage, including which processes can populate each field. The merge process keeps field-level provenance so normalized or derived values can be traced back to their inputs.
 
-The Flight Record Merge Process compares staged BTS and ADS-B records with each other and with candidates in the previous internal-record generation. First segment each ADS-B per-aircraft/day trace in the ADS-B Transformer; a daily trace is not itself one flight. The required match datapoints must be available or resolvable on both sides:
+| Field | Source | Process | Description |
+|---|---|---|---|
+| `airline.name`, `airline.iataCode`, `airline.icaoCode` | BTS reporting-carrier code; Wikidata airline lookup; ADS-B.lol `flight` as supporting evidence | BTS Transformer; ADS-B.lol Transformer; Flight Record Merge Process | Resolved airline identity and known designator codes. |
+| `flightNumber` | BTS reported flight number; ADS-B.lol `flight` is not assumed to be a flight number | BTS Transformer; Flight Record Merge Process | BTS-reported flight number; an ADS-B callsign is not treated as one automatically. |
+| `aircraftHex` | ADS-B.lol `hex` | ADS-B.lol Transformer; Flight Record Merge Process | Aircraft's Mode S hex address, kept as text. |
+| `tailNumber` | BTS `Tail_Number`; FAA aircraft registry for ADS-B.lol records | BTS Transformer; ADS-B.lol Transformer; Flight Record Merge Process | Aircraft registration, distinct from its model and hex address. |
+| `aircraft.manufacturer`, `aircraft.model` | FAA aircraft registry (`MASTER.txt` joined to `ACFTREF.txt`) | BTS Transformer; ADS-B.lol Transformer; Flight Record Merge Process | Airframe manufacturer and model, not an individual aircraft identity. |
+| `departureDateTimeUtc` | BTS `FlightDate` and actual `DepTime`; ADS-B.lol per-point timestamps; airport time-zone rules (reference source TBD) | BTS Transformer; ADS-B.lol Transformer; Flight Record Merge Process | Departure instant normalized to UTC, including date and time; ADS-B-only values are inferred from the trace. |
+| `arrivalDateTimeUtc` | BTS actual `ArrTime`; ADS-B.lol per-point timestamps; airport time-zone rules (reference source TBD) | BTS Transformer; ADS-B.lol Transformer; Flight Record Merge Process | Arrival instant normalized to UTC; ADS-B-only values are inferred from the trace. |
+| `originAirport.*`, `destinationAirport.*` | BTS airport codes; ADS-B.lol endpoint coordinates; versioned FAA NASR and OurAirports references | BTS Transformer; ADS-B.lol Transformer; Flight Record Merge Process | Resolved airport details for the flight endpoints; ADS-B-derived endpoints are inferred. |
+| `regions[].stateName`, `regions[].countyName` | Census TIGER/Line boundaries | Route Processor | Names of every state and county intersected by the selected route geometry. |
+| `regions[].stateCode` | USPS state-code mapping | Route Processor | Two-letter USPS code for each intersected state. |
+| `regions[].countyGeoid` | Census TIGER/Line `GEOID` | Route Processor | Five-digit state-and-county identifier, stored as text to preserve leading zeroes. |
+| `geometry.type`, `geometry.coordinates` | ADS-B.lol observed trace; FAA Preferred Route geometry is temporary analysis input only | ADS-B.lol Transformer; Flight Record Merge Process | Observed flight path as GeoJSON WGS 84 coordinates in `[longitude, latitude]` order. |
+
+The Flight Record Merge Process uses three required signals to determine whether a BTS record and an ADS-B leg describe the same flight:
 
 | Match datapoint | BTS provides | ADS-B.lol provides | How to compare and limitations |
 |---|---|---|---|
-| Aircraft identity (required) | `Tail_Number` | `hex` | Use a time-valid aircraft registry reference to map ADS-B hex to a registration, then compare it with the BTS tail number. If that mapping is unavailable or ambiguous for the flight date, do not automatically join. Preserve `tailNumber` and `aircraftHex` on the flight record; they are separate from the model-level `aircraft` object. |
-| Departure date/time (required) | `FlightDate` and actual `DepTime` when available; BTS time is origin-local `hhmm` | Per-point timestamps, used to infer the flight leg's departure time | Treat `FlightDate` as departure date. Convert to UTC with origin time-zone and daylight-saving rules, then compare departure instants within a small window. If actual departure time or a usable ADS-B departure timestamp is missing, do not automatically join. Validate the precise tolerance against actual data. |
-| Airport pair and direction (required) | `Origin` and `Dest` airport codes | Position coordinates at the beginning and end of the segmented leg | Resolve BTS codes by code system/value and ADS-B coordinates by proximity to the airport reference database. ADS-B airport assignments are inferred; if either endpoint is ambiguous or unresolved, do not automatically join. |
-| Airline and flight designator (supporting) | Reporting carrier and reported flight number | Raw `flight` value when present | BTS reports carrier and flight number separately. ADS-B.lol documents `flight` as a callsign, flight name, or aircraft registration, so do not assume a fixed prefix length or code system. A recognized prefix is supporting evidence only; code-shares and callsign variation can cause differences. |
+| Aircraft identity | `Tail_Number` | `hex` | Map ADS-B hex to a registration using a time-valid aircraft registry reference, then compare with the BTS tail number. If the mapping is unavailable or ambiguous for the flight date, do not automatically join. |
+| Departure date/time | `FlightDate` and actual `DepTime` when available; BTS time is origin-local `hhmm` | Per-point timestamps, used to infer the leg's departure time | Treat `FlightDate` as the departure date. Compare normalized UTC departure instants within a validated tolerance. If either source lacks a usable departure time, do not automatically join. |
+| Airport pair and direction | `Origin` and `Dest` airport codes | Position coordinates at the beginning and end of the segmented leg | Resolve BTS codes by code system and value, and ADS-B coordinates by proximity to the airport reference. ADS-B airport assignments are inferred; if either endpoint is ambiguous or unresolved, do not automatically join. |
+| Airline and flight designator (supporting only) | Reporting carrier and reported flight number | Raw `flight` value, when present | Use as corroborating evidence, not as a required exact match. |
 
 Treat BTS `FlightDate` as the departure/operating date, not the arrival date. Preserve BTS local `DepTime` and `ArrTime` values in the source record; derive UTC timestamps for the merged record using the origin and destination airport time zones and applicable daylight-saving rules. The arrival timestamp may fall on a different date.
 
-The Flight Record Merge Process compares staged records using all three required datapoints—mapped source aircraft identity, departure date/time, and directional airport pair—when available and consistent. Normalize BTS local time and ADS-B timestamps to UTC before comparison; validate the precise small-window tolerance against actual data and do not assume exact timestamp equality. The airport pair and departure date alone may not distinguish multiple legs by the same aircraft on the same day. Airline and flight-number details are additional supporting evidence, not required exact matches. If exactly one record has a supported match, include the incoming source reference, fields, and provenance in the next generation while preserving its `recordId`. If no unique match is found, create a separate record with its own `recordId`; retain compared values and provenance, and keep ambiguous candidates unmerged. The merge must be idempotent by source record identity, so reprocessing a staged dataset does not create duplicates. It must also prevent competing merge runs from publishing different outputs from the same previous generation. Write a new internal-record generation without modifying the input generation, then promote only a completed output. The precise transaction, locking, or generation-promotion mechanism depends on the selected storage technology. The `recordId` is the only internal identifier. Airline and airport identity uses explicit names and source/reference codes, not generated internal IDs. FAA preferred-route options describe routes, not individual flights, so they have route-option IDs and are associated with a database record only when used to derive its route geometry.
+Merge only when all three required signals are consistent and support one unique match; otherwise, keep the records separate. Aircraft identity, departure date, or airport pair alone is insufficient to identify a flight reliably.
 
 The airline object carries the resolved airline name and IATA/ICAO designators when known; do not create an internal airline ID. Seed the lookup from Wikidata's IATA airline designator (P229) and ICAO airline designator (P230) properties; these are community-maintained structured data under CC0, not an authoritative or guaranteed-complete roster. Map BTS reporting-carrier codes to explicit airline details; BTS provides its reporting carrier separately from its flight number. ADS-B.lol's historical `flight` value is documented as a callsign, flight name, or aircraft registration, up to 8 characters ([readsb trace schema](https://github.com/wiedehopf/readsb/blob/dev/README-json.md#trace-jsons)). Do not assume it always consists of an airline prefix plus a flight number, or that prefix length alone determines IATA versus ICAO. For values that do match a recognized designator-plus-number format, a lookup may produce a candidate; retain the raw value and do not treat that candidate as confirmed without corroboration. If the merge process links an ADS-B record to BTS, use the BTS airline information with its provenance. Do not equate codes solely by their text: IATA codes may be shared, and ambiguous mappings must remain unresolved until supported by other evidence. An unmatched aircraft track can leave the airline fields absent. Include both known codes in the published airline catalog entry.
 
@@ -378,25 +392,20 @@ The county check must test each line segment against county polygons; checking o
 
 The Passport aircraft object represents a model, not an individual registered airplane. Populate only `aircraft.manufacturer` and `aircraft.model` from FAA aircraft reference data when available, retaining the lookup snapshot and field provenance; leave them absent when they cannot be resolved. Keep `tailNumber` and `aircraftHex` as separate fields on each flight record for source identity, matching, and model resolution; do not use them as the aircraft-model aggregate's identity. Per-coordinate timestamps, altitude, speed, and heading are not required for a two-dimensional county intersection. The final regional catalog can retain the resulting aircraft-model-to-county association and provenance rather than the full track geometry.
 
-## MVP data sources
+## ADS-B.lol ODbL and public release
 
-| Source | Data used | Role and limits |
-|---|---|---|
-| [BTS Reporting Carrier On-Time Performance](https://www.transtats.bts.gov/Fields.asp?gnoyr_VQ=FGJ) | Flight date, reporting airline and flight number, origin, destination, tail number, and actual departure/arrival times when available; actual times are airport-local `hhmm` | Supplies U.S. reporting-carrier airport pairs and airline identity. It does not include aircraft hex or flown path, and excludes flights outside its reporting scope. |
-| [Wikidata IATA airline designator (P229)](https://www.wikidata.org/wiki/Property:P229) and [ICAO airline designator (P230)](https://www.wikidata.org/wiki/Property:P230) | Airline item, name, IATA designator, and ICAO designator | Current open seed for the compiled airline lookup. Structured data is CC0; community-maintained coverage and correctness are not guaranteed. Retain the Wikidata item ID and source snapshot, and manually review misses or conflicts. |
-| [OurAirports](https://ourairports.com/data/) | Airport `icao_code`, `iata_code`, `gps_code`, `local_code`, and `ident` fields | Public-domain code supplement for explicit IATA values and other known aliases. Global coverage is not required for the U.S.-focused application. Preserve code-system/source provenance: `ident` and `gps_code` are not guaranteed to be ICAO codes, and the dataset does not promise every alias. |
-| [FAA Preferred Routes Database](https://www.fly.faa.gov/rmt/nfdc_preferred_routes_database) | Origin/destination, route string, route type, area, aircraft limitations, altitude, direction, and ARTCC fields; [CSV download](https://www.fly.faa.gov/rmt/data_file/prefroutes_db.csv) | Provides source-attributed route options for airport pairs, not a record of the route a particular flight actually flew. The page publishes an effective date range; historical snapshots for the full BTS year have not been confirmed. |
-| [FAA 28-Day NASR Subscription](https://www.faa.gov/air_traffic/flight_info/aeronav/aero_data/NASR_Subscription) and [Airspace Fixes](https://nfdc.faa.gov/nfdcApps/services/ajv5/fixes.jsp) | APT airport records include a FAA Location Identifier and an ICAO Identifier; fix and aeronautical reference data; [Part 95 Consolidation](https://www.faa.gov/air_traffic/flight_info/aeronav/aero_data/Part_95_Consolidation) for published route references | Useful for U.S. airport-code crosswalks and decoding route strings. The FAA Location Identifier is not an explicit IATA field, and non-U.S. airport coverage is limited; supplement with a global source for IATA and other codes. Confirm the specific files and fields needed for route decoding. |
-| [FAA Releasable Aircraft Database](https://www.faa.gov/licenses_certificates/aircraft_certification/aircraft_registry/releasable_aircraft_download) | Mode S Code Hex, registration, manufacturer, model, and aircraft reference codes | Maps U.S.-registered aircraft identifiers to manufacturer/model data. Historical tail-number/hex matching and non-U.S. coverage need validation. |
-| [U.S. Census TIGER/Line county boundaries](https://www.census.gov/geographies/mapping-files/time-series/geo/tiger-line-file.html) | County polygon geometry, `STATEFP`, `COUNTYFP`, and `GEOID` | Used to intersect a track or FAA-derived route with counties. Store the five-digit `GEOID` as `countyGeoid` and record the boundary vintage used for each catalog build. |
-| [ADS-B.lol historical data](https://www.adsb.lol/docs/open-data/historical) | Per-aircraft/day traces with `hex`, optional `flight` value, and time-stamped latitude/longitude positions | Supplies ADS-B aircraft identity and trace timing/geometry for matching and county crossings. Airport endpoints are inferred from coordinates; `flight` is not a guaranteed airline identifier. Archives cover the whole sky and require batch filtering. The provider documents ODbL 1.0; review attribution and share-alike requirements before use. |
+The ADS-B.lol historical archive is licensed under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/). Public catalog releases must meet the applicable attribution, share-alike, and derivative-data access conditions. ODbL applies to database rights, not the ETL software; have the legal classification of the merged and aggregated outputs reviewed before launch.
 
-These are proposed MVP inputs, not confirmed integrations. In particular, route-history availability, route-string decoding, and source terms must be validated. Where FAA preferred route geometry is used, retain its source and effective period with the derived state/county memberships.
+- **Public files:** Make the published catalog files and current-release manifest publicly readable from S3. Public access can be limited to those release objects; the bucket and unrelated contents do not need to be public.
+- **Attribution:** Associate a notice with each release stating that it contains information from the ADS-B.lol historical database, that the source is available under ODbL 1.0, and linking to the archive and license. Include the one-year data window, exact archive release identifiers, and a description of transformations such as filtering, flight-leg segmentation, matching, region assignment, and aggregation. Preserve upstream license and database-right notices.
+- **Share-alike:** Any derivative database that is publicly used must be offered under ODbL 1.0 or a compatible license. Keep source provenance and applicable data licenses identifiable when combining ADS-B.lol records with BTS or other sources; do not assume the ODbL applies to unrelated datasets or application code.
+- **Access to derived data:** For public use of a derivative database or a produced work from one, offer recipients, free online, either a machine-readable copy of the derivative database or a file containing the complete alterations/additional contents or the method used to make them. Publish the selected offer alongside each catalog release.
+- **Temporary build databases:** Because H2 working databases are discarded after the annual full rebuild, preserve exact input-release identifiers and a reproducible build method, or publish the required machine-readable derivative/alteration artifact. Confirm with legal counsel which option satisfies ODbL 1.0 for the final output.
 
 ## Static file publication
 
 - Publish separate catalog files for county, state, and U.S. national scopes. A state or national file can be generated from the same source-attributed contributions as its county files.
-- Store immutable, versioned build output in S3. Update a small manifest to select the current release after the files are complete; retain older releases for rollback.
+- Store immutable, versioned build output in S3. Make the catalog files and manifest publicly readable, then update the manifest to select the current release only after all files and license/provenance notices are complete; retain older releases for rollback.
 - The client downloads the requested regional file. The catalog files do not contain user-specific check-off state.
 - An optional CDN and HTTP caching can reduce repeat object requests. Request and data-transfer costs should be considered alongside S3 storage costs.
 
